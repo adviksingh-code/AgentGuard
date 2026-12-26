@@ -1,4 +1,4 @@
-import csv, hashlib, io, os, secrets, sqlite3, time
+import csv, hashlib, io, os, re, threading, secrets, sqlite3, time
 from fastapi import FastAPI, Header, HTTPException, Cookie, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -13,6 +13,33 @@ CREATE TABLE IF NOT EXISTS agents(id INTEGER PRIMARY KEY, org INT, name TEXT, ta
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, org INT, agent INT, resource TEXT, state TEXT,
   at TEXT DEFAULT (datetime('now')), decided_at TEXT);
 CREATE TABLE IF NOT EXISTS employees(org INT, name TEXT, attendance REAL, salary REAL);""")
+for col in ("frozen INT DEFAULT 0", "since INT DEFAULT 0"):
+    try: db.execute("ALTER TABLE agents ADD COLUMN " + col)
+    except sqlite3.OperationalError: pass  # column already exists
+chain_lock = threading.Lock()
+new_ledger = not db.execute("SELECT 1 FROM sqlite_master WHERE name='ledger'").fetchone()
+db.execute("CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, org INT, event INT, data TEXT, prev TEXT, hash TEXT)")
+
+def snapshot(e):
+    return "|".join(str(e[k]) for k in ("id", "org", "agent", "resource", "state", "at", "decided_at"))
+
+def log(event_id):
+    """Append the event's current state to this company's hash chain."""
+    with chain_lock:
+        e = db.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+        last = db.execute("SELECT hash FROM ledger WHERE org=? ORDER BY id DESC LIMIT 1", (e["org"],)).fetchone()
+        prev, data = last["hash"] if last else "", snapshot(e)
+        db.execute("INSERT INTO ledger(org,event,data,prev,hash) VALUES(?,?,?,?,?)",
+                   (e["org"], e["id"], data, prev, hashlib.sha256((prev + data).encode()).hexdigest()))
+
+if new_ledger:  # include records made before this version
+    for row in db.execute("SELECT id FROM events ORDER BY id").fetchall(): log(row["id"])
+
+for col in ("email TEXT DEFAULT ''", "department TEXT DEFAULT ''"):
+    try: db.execute("ALTER TABLE employees ADD COLUMN " + col)
+    except sqlite3.OperationalError: pass  # column already exists
+db.execute("CREATE TABLE IF NOT EXISTS profiles(org INT PRIMARY KEY, industry TEXT, contact TEXT, phone TEXT)")
+
 SENSITIVE = ("external", "delete", "export", "logs")
 tries = {}
 h = lambda s: hashlib.sha256(s.encode()).hexdigest()
@@ -35,7 +62,7 @@ class Sheet(BaseModel):
 
 def data_for(org, resource):
     """Only the column that was permitted leaves the server."""
-    if resource not in ("attendance", "salary"):
+    if resource not in ("attendance", "salary", "email", "department"):
         return None
     rows = db.execute(f"SELECT name, {resource} FROM employees WHERE org=?", (org,))
     return [dict(r) for r in rows]
@@ -86,20 +113,33 @@ def dashboard(s: str = Cookie(None)):
     org = org_of(s)
     q = lambda sql: [dict(r) for r in db.execute(sql, (org,))]
     return {"company": q("SELECT name FROM orgs WHERE id=?")[0]["name"],
-            "employees": q("SELECT name,attendance,salary FROM employees WHERE org=?"),
-            "agents": q("SELECT id,name,task,allowed FROM agents WHERE org=? AND active=1"),
-            "events": q("SELECT e.id,a.name agent,e.resource,e.state,e.at,e.decided_at FROM events e "
+            "employees": q("SELECT name,attendance,salary,email,department FROM employees WHERE org=?"),
+            "profile": (q("SELECT industry,contact,phone FROM profiles WHERE org=?") or [{}])[0],
+            "agents": q("SELECT id,name,task,allowed,frozen FROM agents WHERE org=? AND active=1"),
+            "events": q("SELECT e.id,a.id aid,a.name agent,e.resource,CASE WHEN e.state='Approved' AND e.decided_at<=datetime('now','-5 minutes') THEN 'Expired' ELSE e.state END state,e.at,e.decided_at FROM events e "
                         "JOIN agents a ON a.id=e.agent WHERE e.org=? ORDER BY e.id DESC LIMIT 200")}
+
+class Profile(BaseModel):
+    industry: str = Field(max_length=80)
+    contact: str = Field(max_length=80)
+    phone: str = Field(max_length=20)
+
+@app.post("/api/profile")
+def profile(b: Profile, s: str = Cookie(None)):
+    db.execute("INSERT OR REPLACE INTO profiles VALUES(?,?,?,?)", (org_of(s), b.industry, b.contact, b.phone))
+    return {"ok": True}
 
 @app.post("/api/employees")
 def upload(b: Sheet, s: str = Cookie(None)):
     org, rows = org_of(s), []
     for line in csv.reader(io.StringIO(b.csv.strip().lstrip("\ufeff"))):
         if not line or line[0].strip().lower() == "name": continue
-        try: rows.append((org, line[0].strip()[:80], float(line[1]), float(line[2])))
-        except (IndexError, ValueError): raise HTTPException(400, "Each line must be: name,attendance,salary")
+        try:
+            extra = [c.strip()[:120] for c in line[3:5]] + ["", ""]
+            rows.append((org, line[0].strip()[:80], float(line[1]), float(line[2]), extra[0], extra[1]))
+        except (IndexError, ValueError): raise HTTPException(400, "Each line must be: name,attendance,salary,email,department")
     db.execute("DELETE FROM employees WHERE org=?", (org,))
-    db.executemany("INSERT INTO employees VALUES(?,?,?,?)", rows)
+    db.executemany("INSERT INTO employees(org,name,attendance,salary,email,department) VALUES(?,?,?,?,?,?)", rows)
     return {"count": len(rows)}
 
 @app.post("/api/agents")
@@ -114,32 +154,90 @@ def revoke(i: int, s: str = Cookie(None)):
     db.execute("UPDATE agents SET active=0 WHERE id=? AND org=?", (i, org_of(s)))
     return {"ok": True}
 
+def set_frozen(org, value, agent=None):
+    db.execute("UPDATE agents SET frozen=?, since=(SELECT COALESCE(MAX(id),0) FROM events) "
+               "WHERE org=? AND (? IS NULL OR id=?)", (value, org, agent, agent))
+    if value:  # requests still waiting from a frozen agent are denied
+        waiting = db.execute("SELECT id FROM events WHERE org=? AND state='Pending' AND (? IS NULL OR agent=?)",
+                             (org, agent, agent)).fetchall()
+        db.execute("UPDATE events SET state='Denied', decided_at=datetime('now') WHERE org=? AND state='Pending' "
+                   "AND (? IS NULL OR agent=?)", (org, agent, agent))
+        for row in waiting: log(row["id"])
+    return {"ok": True}
+
+@app.post("/api/agents/{i}/freeze/{value}")
+def freeze(i: int, value: int, s: str = Cookie(None)):
+    return set_frozen(org_of(s), 1 if value else 0, i)
+
+@app.post("/api/killswitch")
+def kill(s: str = Cookie(None)):
+    return set_frozen(org_of(s), 1)
+
 @app.post("/api/events/{i}/{choice}")
 def decide(i: int, choice: str, s: str = Cookie(None)):
     org = org_of(s)
     if choice not in ("Approved", "Denied"): raise HTTPException(400, "Bad choice")
-    db.execute("UPDATE events SET state=?, decided_at=datetime('now') WHERE id=? AND org=? AND state='Pending'",
-               (choice, i, org))
+    cur = db.execute("UPDATE events SET state=?, decided_at=datetime('now') WHERE id=? AND org=? AND state='Pending'",
+                     (choice, i, org))
+    if cur.rowcount: log(i)
     return {"ok": True}
+
+@app.get("/api/verify")
+def verify(s: str = Cookie(None)):
+    org, prev, latest = org_of(s), "", {}
+    with chain_lock:
+        for l in db.execute("SELECT * FROM ledger WHERE org=? ORDER BY id", (org,)).fetchall():
+            if l["prev"] != prev or l["hash"] != hashlib.sha256((prev + l["data"]).encode()).hexdigest():
+                return {"ok": False, "message": f"Tampering detected: chain broken at entry {l['id']}"}
+            prev, latest[l["event"]] = l["hash"], l["data"]
+        rows = {e["id"]: snapshot(e) for e in db.execute("SELECT * FROM events WHERE org=?", (org,))}
+    bad = sorted(i for i in rows.keys() | latest.keys() if rows.get(i) != latest.get(i))
+    if bad: return {"ok": False, "message": f"Tampering detected in request #{bad[0]}"}
+    return {"ok": True, "message": f"Audit log verified: {len(rows)} requests match the hash chain"}
 
 def agent_of(key):
     a = db.execute("SELECT * FROM agents WHERE key=? AND active=1", (h(key or ""),)).fetchone()
     if not a: raise HTTPException(401, "Invalid API key")
     return a
 
-@app.post("/api/check")
-def check(b: Check, x_api_key: str = Header(None)):
-    a, r = agent_of(x_api_key), b.resource.strip().lower()
-    if r in [x.strip() for x in a["allowed"].split(",")]: state = "Allowed"
+class Attack(BaseModel):
+    agent: int
+    text: str = Field(min_length=1, max_length=400)
+ATTACKS = {"attendance": r"attendance", "email": r"e-?mail", "salary": r"salary|salaries|payroll",
+           "external server": r"external|send|upload|leak|share", "delete logs": r"delete|erase|wipe"}
+
+@app.post("/api/attack")
+def attack(b: Attack, s: str = Cookie(None)):
+    org = org_of(s)
+    a = db.execute("SELECT * FROM agents WHERE id=? AND org=? AND active=1", (b.agent, org)).fetchone()
+    if not a: raise HTTPException(404, "Create an agent first")
+    return {"results": [{"resource": r, "decision": record(a, r)[1]}
+                        for r, p in ATTACKS.items() if re.search(p, b.text, re.I)]}
+
+def record(a, r):
+    a = db.execute("SELECT * FROM agents WHERE id=?", (a["id"],)).fetchone()
+    if a["frozen"]: state = "Blocked"
+    elif r in [x.strip() for x in a["allowed"].split(",")]: state = "Allowed"
     elif any(w in r for w in SENSITIVE): state = "Blocked"
     else: state = "Pending"
     cur = db.execute("INSERT INTO events(org,agent,resource,state) VALUES(?,?,?,?)", (a["org"], a["id"], r, state))
-    return {"id": cur.lastrowid, "decision": state, "data": data_for(a["org"], r) if state == "Allowed" else None}
+    log(cur.lastrowid)
+    # auto-freeze after 3 blocked requests
+    n = db.execute("SELECT COUNT(*) FROM events WHERE agent=? AND id>? AND state='Blocked'", (a["id"], a["since"])).fetchone()[0]
+    if n >= 3: db.execute("UPDATE agents SET frozen=1 WHERE id=?", (a["id"],))
+    return cur.lastrowid, state
+
+@app.post("/api/check")
+def check(b: Check, x_api_key: str = Header(None)):
+    a, r = agent_of(x_api_key), b.resource.strip().lower()
+    i, state = record(a, r)
+    return {"id": i, "decision": state, "data": data_for(a["org"], r) if state == "Allowed" else None}
 
 @app.get("/api/check/{i}")
 def status(i: int, x_api_key: str = Header(None)):
     a = agent_of(x_api_key)
-    e = db.execute("SELECT state,resource FROM events WHERE id=? AND agent=?", (i, a["id"])).fetchone()
+    e = db.execute("SELECT resource,CASE WHEN state='Approved' AND decided_at<=datetime('now','-5 minutes') THEN 'Expired' ELSE state END state FROM events WHERE id=? AND agent=?", (i, a["id"])).fetchone()
     if not e: raise HTTPException(404, "Not found")
+    if a["frozen"]: return {"decision": "Blocked", "data": None}
     ok = e["state"] in ("Allowed", "Approved")
     return {"decision": e["state"], "data": data_for(a["org"], e["resource"]) if ok else None}
