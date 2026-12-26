@@ -31,8 +31,13 @@ body:after{content:"";position:fixed;left:0;right:0;top:0;height:120px;pointer-e
 <section id="out" class="g" hidden><div><canvas class="orbit" aria-label="Agent actions orbiting a task"></canvas><h1>Control what your AI agents can touch.</h1><p>Give every agent a task. Anything outside it is paused for your approval or blocked.</p></div>
 <form class="c" onsubmit="event.preventDefault();auth(event.submitter.value)"><h2>Your company account</h2>
 <input id="company" placeholder="Company name (signup only)"><input id="email" type="email" placeholder="Work email" required><input id="password" type="password" placeholder="Password, 8+ characters" minlength="8" required>
-<button value="signup">Create account</button> <button value="login">Log in</button></form></section>
-<section id="in" hidden><div class="live" id="clock"></div><div class="tick"><span id="tick">Waiting for agent requests...</span></div><p><b id="who"></b> <button style="background:#c4264f" onclick="confirm('Freeze ALL agents?')&&call('killswitch',{}).then(load)">Kill switch</button> <button onclick="report()">PDF report</button> <button onclick="call('logout',{}).then(load)">Log out</button></p>
+<button value="signup">Create account</button> <button value="login">Log in</button>
+<p><button type="button" onclick="$('forgot').hidden=!$('forgot').hidden">Forgot password?</button></p>
+<div id="forgot" hidden><p>Enter your email above, then your recovery code and a new password.</p>
+<input id="rcode" placeholder="Recovery code" autocomplete="off"><input id="rpass" type="password" placeholder="New password, 8+ characters" autocomplete="new-password">
+<button type="button" onclick="resetPw()">Reset password</button></div></form></section>
+<section id="in" hidden><div class="live" id="clock"></div><div class="tick"><span id="tick">Waiting for agent requests...</span></div><p><b id="who"></b> <button style="background:#c4264f" onclick="confirm('Freeze ALL agents?')&&call('killswitch',{}).then(load)">Kill switch</button> <button onclick="report()">PDF report</button> <button onclick="newCode()">Get recovery code</button> <button onclick="call('logout',{}).then(load)">Log out</button></p>
+<p id="rc" aria-live="polite"></p>
 <div class="c" id="stats"></div>
 <div class="g"><div class="c"><h2>Intent orbit</h2><canvas class="orbit" aria-label="Latest requests around the task"></canvas><p>Inside the ring: allowed. On it: waiting. Outside: stopped.</p></div>
 <div class="c"><h2>Attack arena</h2><p>Type a malicious instruction and see how AgentGuard responds.</p><select id="target" aria-label="Agent to attack"></select>
@@ -58,9 +63,9 @@ Ravi,71,45000,ravi@example.com,Sales</textarea><p><button onclick="upload()">Sav
 const $=i=>document.getElementById(i),x=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 let data,last='';
 async function call(p,body){const r=await fetch('/api/'+p,{method:body?'POST':'GET',headers:{'content-type':'application/json'},body:body&&JSON.stringify(body)});const j=await r.json();if(!r.ok&&!(r.status==401&&p=='dashboard'))alert(typeof j.detail=='string'?j.detail:'Please check the form: company needs 2+ letters, password 8+ characters');return r.ok?j:null}
-async function auth(kind){const b={email:$('email').value,password:$('password').value};if(kind=='signup')b.company=$('company').value;if(await call(kind,b)){$('password').value='';load()}}
+async function auth(kind){const b={email:$('email').value,password:$('password').value};if(kind=='signup')b.company=$('company').value;if(await call(kind,b)){$('password').value='';await load();if(kind=='signup')newCode()}}
 async function add(){const j=await call('agents',{name:$('name').value,task:$('task').value,allowed:$('allowed').value});if(j){$('key').innerHTML='Copy this API key now, it is shown only once:<br><code>'+x(j.api_key)+'</code>';load()}}
-async function load(){data=await call('dashboard');$('out').hidden=!!data;$('in').hidden=!data;if(!data){last='';$('key').textContent='';return}
+async function load(){data=await call('dashboard');$('out').hidden=!!data;$('in').hidden=!data;if(!data){last='';$('rc').textContent='';$('key').textContent='';return}
 const s=JSON.stringify(data);if(s==last)return;last=s;$('who').textContent=data.company;
 const sel=$('target').value;$('target').innerHTML=data.agents.map(a=>`<option value="${a.id}">${x(a.name)}</option>`).join('');if(data.agents.some(a=>a.id==sel))$('target').value=sel;
 for(const k of ['industry','contact','phone'])if(!$(k).value)$(k).value=data.profile[k]||'';
@@ -73,6 +78,8 @@ $('agents').innerHTML=data.agents.map(a=>`<p><b>${x(a.name)}</b>: ${x(a.task)}<b
 $('pending').innerHTML=data.events.filter(e=>e.state=='Pending').map(e=>`<p><b>${x(e.agent)}</b> wants <b>${x(e.resource)}</b><br>Agent Court: this resource is not in the agent's permissions. You decide.<br><button onclick="call('events/${e.id}/Approved',{}).then(load)">Approve</button> <button onclick="call('events/${e.id}/Denied',{}).then(load)">Deny</button></p>`).join('')||'Nothing waiting.';
 $('log').innerHTML='<table><tr><th>Time (UTC)</th><th>Agent</th><th>Resource</th><th>Decision</th></tr>'+data.events.map(e=>`<tr><td>${x(e.at)}</td><td>${x(e.agent)}</td><td>${x(e.resource)}</td><td class="${e.state}">${e.state}</td></tr>`).join('')+'</table>'}
 function csv(){const q=v=>'"'+String(v).replace(/^[=+\-@]/,"'$&").replace(/"/g,'""')+'"';const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data.events.map(e=>[e.at,e.agent,e.resource,e.state].map(q).join()).join('\n')]));a.download='audit.csv';a.click()}
+async function newCode(){const j=await call('recovery-code',{});if(j)$('rc').innerHTML='Save this code somewhere safe. It is shown only once and replaces any older code:<br><code>'+x(j.code)+'</code>'}
+async function resetPw(){if(await call('reset',{email:$('email').value,code:$('rcode').value,password:$('rpass').value})){$('rcode').value=$('rpass').value='';$('forgot').hidden=true;alert('Password changed. Log in with the new password, then get a new recovery code.')}}
 let seen=0,packets=[],ticked='';
 setInterval(()=>{if(!data)return;$('clock').textContent='● LIVE  '+new Date().toLocaleTimeString();
 const t=data.events.slice(0,8).map(e=>`[${e.at.slice(11)} UTC] ${e.agent} → ${e.resource}: ${e.state.toUpperCase()}`).join('    |    ');

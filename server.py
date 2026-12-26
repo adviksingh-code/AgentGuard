@@ -146,6 +146,34 @@ def seed_demo():
 
 seed_demo()
 
+db.execute("CREATE TABLE IF NOT EXISTS recovery(org INT PRIMARY KEY, code TEXT)")
+
+class Reset(Login):  # password here is the NEW password
+    code: str = Field(min_length=8, max_length=40)
+
+@app.post("/api/recovery-code")
+def recovery_code(s: str = Cookie(None)):
+    org, code = org_of(s), secrets.token_hex(8)
+    db.execute("DELETE FROM recovery WHERE org=?", (org,))
+    db.execute("INSERT INTO recovery VALUES(?,?)", (org, h(code)))
+    return {"code": code}
+
+@app.post("/api/reset")
+def reset_password(b: Reset):
+    email, key = b.email.lower(), "reset:" + b.email.lower()
+    recent = [t for t in tries.get(key, []) if t > time.time() - 300]
+    if len(recent) >= 5: raise HTTPException(429, "Too many attempts, wait 5 minutes")
+    r = db.execute("SELECT r.org, r.code FROM recovery r JOIN orgs o ON o.id=r.org WHERE o.email=?", (email,)).fetchone()
+    if not r or not secrets.compare_digest(r["code"], h(b.code.strip().lower())):
+        tries[key] = recent + [time.time()]
+        raise HTTPException(401, "Wrong email or recovery code")
+    salt = secrets.token_bytes(16)
+    db.execute("UPDATE orgs SET salt=?, pw=? WHERE id=?", (salt, hpw(b.password, salt), r["org"]))
+    db.execute("DELETE FROM recovery WHERE org=?", (r["org"],))  # each code works once
+    db.execute("DELETE FROM sessions WHERE org=?", (r["org"],))
+    tries.pop(email, None)
+    return {"ok": True}
+
 @app.get("/")
 def home(): return FileResponse("index.html")
 
