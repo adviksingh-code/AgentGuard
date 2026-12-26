@@ -4,8 +4,66 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 app = FastAPI(title="AgentGuard")
-db = sqlite3.connect(os.getenv("DB_PATH", "agentguard.db"), check_same_thread=False, isolation_level=None)
-db.row_factory = sqlite3.Row
+PG_URL = os.getenv("DATABASE_URL", "").strip()
+
+class Row(dict):
+    def __getitem__(self, k):
+        return list(self.values())[k] if isinstance(k, int) else super().__getitem__(k)
+
+class Result(list):
+    lastrowid = rowcount = None
+    def fetchone(self): return self[0] if self else None
+    def fetchall(self): return self
+
+class Postgres:
+    """Lets the SQLite-style queries below run on Neon (PostgreSQL)."""
+    NOW = "to_char(now() AT TIME ZONE 'utc'{}, 'YYYY-MM-DD HH24:MI:SS')"
+    def __init__(self, url):
+        import psycopg
+        self.pg, self.url, self.conn, self.lock = psycopg, url, None, threading.RLock()
+    def translate(self, sql):
+        for a, b in (("datetime('now','-5 minutes')", self.NOW.format(" - interval '5 minutes'")),
+                     ("datetime('now')", self.NOW.format("")),
+                     ("INTEGER PRIMARY KEY", "SERIAL PRIMARY KEY"), ("BLOB", "BYTEA"), (" REAL", " DOUBLE PRECISION"),
+                     ("ADD COLUMN ", "ADD COLUMN IF NOT EXISTS "), ("? IS NULL", "CAST(? AS INTEGER) IS NULL"),
+                     ("FROM sqlite_master WHERE name=", "FROM information_schema.tables WHERE table_name=")):
+            sql = sql.replace(a, b)
+        if sql.startswith("INSERT OR REPLACE INTO profiles"):
+            sql = sql.replace("OR REPLACE ", "") + (" ON CONFLICT (org) DO UPDATE SET industry=EXCLUDED.industry,"
+                                                    " contact=EXCLUDED.contact, phone=EXCLUDED.phone")
+        if sql.startswith(("INSERT INTO orgs", "INSERT INTO events")):
+            sql += " RETURNING id"
+        return sql.replace("?", "%s")
+    def execute(self, sql, args=()):
+        sql = self.translate(sql)
+        with self.lock:
+            for attempt in (1, 2):
+                try:
+                    if self.conn is None or self.conn.closed:
+                        self.conn = self.pg.connect(self.url, autocommit=True)
+                    cur = self.conn.execute(sql, args or None)
+                    break
+                except self.pg.errors.UniqueViolation as e:
+                    raise sqlite3.IntegrityError(str(e))
+                except self.pg.OperationalError:  # Neon closes idle connections: reconnect once
+                    self.conn = None
+                    if attempt == 2: raise
+            names = [c.name for c in cur.description or []]
+            out = Result(Row(zip(names, r)) for r in cur.fetchall()) if names else Result()
+            out.rowcount = cur.rowcount
+            if sql.endswith(" RETURNING id"): out.lastrowid = out[0]["id"]
+            return out
+    def executemany(self, sql, rows):
+        for r in rows: self.execute(sql, r)
+    def executescript(self, script):
+        for part in script.split(";"):
+            if part.strip(): self.execute(part.strip())
+
+if PG_URL:
+    db = Postgres(PG_URL)
+else:
+    db = sqlite3.connect(os.getenv("DB_PATH", "agentguard.db"), check_same_thread=False, isolation_level=None)
+    db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS orgs(id INTEGER PRIMARY KEY, name TEXT, email TEXT UNIQUE, salt BLOB, pw BLOB);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, org INT, expires REAL);
@@ -77,6 +135,16 @@ def org_of(s):
     r = db.execute("SELECT org FROM sessions WHERE token=? AND expires>?", (h(s or ""), time.time())).fetchone()
     if not r: raise HTTPException(401, "Please log in")
     return r["org"]
+
+def seed_demo():
+    """Recreate the demo account after a restart wipes the database (values come from environment variables)."""
+    email, pw = os.getenv("DEMO_EMAIL", "").strip().lower(), os.getenv("DEMO_PASSWORD", "")
+    if len(email) < 5 or len(pw) < 8 or db.execute("SELECT 1 FROM orgs WHERE email=?", (email,)).fetchone():
+        return
+    salt = secrets.token_bytes(16)
+    db.execute("INSERT INTO orgs(name,email,salt,pw) VALUES(?,?,?,?)", ("Demo Company", email, salt, hpw(pw, salt)))
+
+seed_demo()
 
 @app.get("/")
 def home(): return FileResponse("index.html")
