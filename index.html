@@ -1,0 +1,73 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AgentGuard</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;font:15px/1.6 system-ui,sans-serif;color:#f3f1ff;background:radial-gradient(900px 600px at 80% 0,#2a1d6e,#0c0a24 70%);min-height:100vh}
+main{max-width:1100px;margin:auto;padding:24px}h1{font-size:clamp(2.4rem,6vw,4.5rem);line-height:1.05;margin:0 0 16px}
+.g{display:grid;gap:20px;grid-template-columns:repeat(auto-fit,minmax(min(330px,100%),1fr));align-items:start}
+.c{background:#17143acc;border:1px solid #332d6b;border-radius:16px;padding:20px;margin-bottom:20px;min-width:0;overflow-x:auto}
+input,button{font:inherit;color:inherit;border-radius:9px;border:1px solid #453d8f;background:#0c0a24;padding:10px 14px}
+input{width:100%;margin-bottom:10px}button{cursor:pointer;background:#5b46e0}
+table{width:100%;border-collapse:collapse}td,th{padding:7px;text-align:left;border-bottom:1px solid #332d6b}
+.Allowed,.Approved{color:#35e0b0}.Pending{color:#ffbe4d}.Blocked,.Denied{color:#ff5c8a}code{word-break:break-all;color:#ffbe4d}
+#bg{position:fixed;inset:0;width:100%;height:100%;z-index:-1}
+.c{backdrop-filter:blur(8px);animation:in .7s both;transition:transform .25s,border-color .25s}.c:hover{transform:translateY(-4px);border-color:#8f7bff}
+@keyframes in{from{opacity:0;translate:0 30px}}
+h1{background:linear-gradient(90deg,#fff,#8f7bff,#35e0b0,#fff);background-size:300%;-webkit-background-clip:text;color:transparent;animation:sh 8s linear infinite}@keyframes sh{to{background-position:300%}}
+#flow{width:100%;height:240px;display:block}textarea{width:100%;font:inherit;color:inherit;background:#0c0a24;border:1px solid #453d8f;border-radius:9px;padding:10px}
+#stats{display:flex;flex-wrap:wrap;gap:36px}#stats b{display:block;font-size:2.4rem}
+#pending p{padding:10px;border:1px solid #ffbe4d;border-radius:10px;animation:pu 1.4s infinite alternate}@keyframes pu{to{box-shadow:0 0 18px #ffbe4d88}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important}}
+</style></head><body><canvas id="bg" aria-hidden="true"></canvas><main>
+<section id="out" class="g" hidden><div><h1>Control what your AI agents can touch.</h1><p>Give every agent a task. Anything outside it is paused for your approval or blocked.</p></div>
+<form class="c" onsubmit="event.preventDefault();auth(event.submitter.value)"><h2>Your company account</h2>
+<input id="company" placeholder="Company name (signup only)"><input id="email" type="email" placeholder="Work email" required><input id="password" type="password" placeholder="Password, 8+ characters" minlength="8" required>
+<button value="signup">Create account</button> <button value="login">Log in</button></form></section>
+<section id="in" hidden><p><b id="who"></b> <button onclick="call('logout',{}).then(load)">Log out</button></p>
+<div class="c" id="stats"></div>
+<div class="c"><h2>Live gateway</h2><canvas id="flow" aria-label="Agent requests passing through AgentGuard"></canvas></div>
+<div class="c"><h2>Company data</h2><p>One employee per line: name,attendance,salary. Use sample data only. Uploading replaces the old list.</p>
+<input type="file" accept=".csv" aria-label="Upload CSV file" onchange="this.files[0]&&this.files[0].text().then(t=>$('sheet').value=t)">
+<textarea id="sheet" rows="5" aria-label="Employee data">name,attendance,salary
+Asha,92,50000
+Ravi,71,45000</textarea><p><button onclick="upload()">Save data</button></p><div id="emp"></div></div>
+<div class="g"><form class="c" onsubmit="event.preventDefault();add()"><h2>Register an AI agent</h2>
+<input id="name" placeholder="Agent name" required><input id="task" placeholder="Its task" required><input id="allowed" placeholder="Allowed resources, e.g. attendance, email">
+<button>Create agent</button><p id="key" aria-live="polite"></p></form><div class="c"><h2>Your agents</h2><div id="agents"></div></div></div>
+<div class="c"><h2>Waiting for approval</h2><div id="pending"></div></div>
+<div class="c"><h2>Audit trail</h2><button onclick="csv()">Download CSV</button><div id="log"></div></div></section>
+</main><script>
+const $=i=>document.getElementById(i),x=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+let data,last='';
+async function call(p,body){const r=await fetch('/api/'+p,{method:body?'POST':'GET',headers:{'content-type':'application/json'},body:body&&JSON.stringify(body)});const j=await r.json();if(!r.ok&&!(r.status==401&&p=='dashboard'))alert(typeof j.detail=='string'?j.detail:'Please check the form: company needs 2+ letters, password 8+ characters');return r.ok?j:null}
+async function auth(kind){const b={email:$('email').value,password:$('password').value};if(kind=='signup')b.company=$('company').value;if(await call(kind,b)){$('password').value='';load()}}
+async function add(){const j=await call('agents',{name:$('name').value,task:$('task').value,allowed:$('allowed').value});if(j){$('key').innerHTML='Copy this API key now, it is shown only once:<br><code>'+x(j.api_key)+'</code>';load()}}
+async function load(){data=await call('dashboard');$('out').hidden=!!data;$('in').hidden=!data;if(!data){last='';$('key').textContent='';return}
+const s=JSON.stringify(data);if(s==last)return;last=s;$('who').textContent=data.company;
+$('emp').innerHTML=data.employees.length?'<table><tr><th>Name</th><th>Attendance %</th><th>Salary</th></tr>'+data.employees.map(e=>`<tr><td>${x(e.name)}</td><td>${e.attendance}</td><td>${e.salary}</td></tr>`).join('')+'</table>':'No data saved yet.';
+const n=s=>data.events.filter(e=>e.state==s).length;
+$('stats').innerHTML=[['Agents',data.agents.length],['Allowed',n('Allowed')+n('Approved')],['Waiting',n('Pending')],['Stopped',n('Blocked')+n('Denied')]].map(v=>`<div><b>${v[1]}</b>${v[0]}</div>`).join('');
+for(const e of [...data.events].reverse())if(e.id>seen){seen=e.id;packets.push({e,t:-packets.length*.3})}
+$('agents').innerHTML=data.agents.map(a=>`<p><b>${x(a.name)}</b>: ${x(a.task)}<br>Allowed: ${x(a.allowed)||'nothing'} <button onclick="call('agents/${a.id}/revoke',{}).then(load)">Revoke</button></p>`).join('')||'No agents yet.';
+$('pending').innerHTML=data.events.filter(e=>e.state=='Pending').map(e=>`<p><b>${x(e.agent)}</b> wants <b>${x(e.resource)}</b> <button onclick="call('events/${e.id}/Approved',{}).then(load)">Approve</button> <button onclick="call('events/${e.id}/Denied',{}).then(load)">Deny</button></p>`).join('')||'Nothing waiting.';
+$('log').innerHTML='<table><tr><th>Time (UTC)</th><th>Agent</th><th>Resource</th><th>Decision</th></tr>'+data.events.map(e=>`<tr><td>${x(e.at)}</td><td>${x(e.agent)}</td><td>${x(e.resource)}</td><td class="${e.state}">${e.state}</td></tr>`).join('')+'</table>'}
+function csv(){const q=v=>'"'+String(v).replace(/^[=+\-@]/,"'$&").replace(/"/g,'""')+'"';const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data.events.map(e=>[e.at,e.agent,e.resource,e.state].map(q).join()).join('\n')]));a.download='audit.csv';a.click()}
+let seen=0,packets=[];
+async function upload(){if(await call('employees',{csv:$('sheet').value}))load()}
+const still=matchMedia('(prefers-reduced-motion:reduce)').matches;
+const dots=Array.from({length:70},()=>[Math.random(),Math.random(),Math.random()-.5,Math.random()-.5]);
+const fit=c=>{if(c.width!=c.clientWidth||c.height!=c.clientHeight){c.width=c.clientWidth;c.height=c.clientHeight}return c.getContext('2d')};
+let tick=0;
+function frame(){tick++;
+const b=$('bg'),g=fit(b),W=b.width,H=b.height;g.clearRect(0,0,W,H);
+for(const d of dots){if(!still){d[0]=(d[0]+d[2]/3000+1)%1;d[1]=(d[1]+d[3]/3000+1)%1}g.fillStyle='#8f7bff';g.fillRect(d[0]*W,d[1]*H,2,2);
+for(const o of dots){const l=Math.hypot((d[0]-o[0])*W,(d[1]-o[1])*H);if(l<110){g.strokeStyle=`rgba(143,123,255,${(1-l/110)/4})`;g.beginPath();g.moveTo(d[0]*W,d[1]*H);g.lineTo(o[0]*W,o[1]*H);g.stroke()}}}
+const f=$('flow');if(f.clientWidth){const c=fit(f),w=f.width,m=f.height/2;c.clearRect(0,0,w,f.height);c.font='14px system-ui';c.textAlign='center';
+c.strokeStyle='#453d8f';c.beginPath();c.moveTo(50,m);c.lineTo(w-50,m);c.stroke();
+for(const [px,t] of [[50,'Agent'],[w/2,'AgentGuard'],[w-50,'Data']]){c.fillStyle='#5b46e0';c.beginPath();c.arc(px,m,px==w/2?36+3*Math.sin(still?0:tick/20):24,0,7);c.fill();c.fillStyle='#fff';c.fillText(t,px,m+62)}
+packets=packets.filter(p=>p.t<1.6);
+for(const p of packets){p.t+=.008;if(p.t<0)continue;const ok=['Allowed','Approved'].includes(p.e.state),wait=p.e.state=='Pending';
+const t=ok?Math.min(p.t,1):Math.min(p.t,.45),px=50+(w-100)*t,col=ok?'#35e0b0':wait?'#ffbe4d':'#ff5c8a';
+c.fillStyle=col;c.shadowColor=col;c.shadowBlur=18;c.beginPath();c.arc(px,m,9,0,7);c.fill();c.shadowBlur=0;c.fillText(`${p.e.resource}: ${p.e.state}`,w/2,30)}}
+requestAnimationFrame(frame)}
+frame();
+load();setInterval(()=>data&&load(),2000);
+</script></body></html>
